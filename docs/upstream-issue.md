@@ -108,23 +108,13 @@ and now lives in evictable page cache — the recipe's intended behaviour.
 
 ### Cost
 
-`output.weight` (lm_head, 497 MiB at IQ3 / 644 MiB at Q4) now runs on CPU every token.
-Measured on UD-Q4_K_XL (5 reps, distinct prompt per rep, fresh server):
+`output.weight` (lm_head — 497 MiB at IQ3_XXS, 644 MiB at Q4_K_XL) is forced onto the CPU,
+so a matvec of that size runs on CPU for every token. That is materially worse than the
+~6% quoted for the Spark, and it is structural rather than a tuning question.
 
-| task | `-ot` workaround | re-split (below) |
-|---|---:|---:|
-| copy-heavy edit | 121.11 ± 6.09 | **165.39 ± 50.65** |
-| free-form prose | 24.43 ± 4.46 | **29.85 ± 1.42** |
-
-⚠ The `-ot` column was taken with an earlier harness that repeated one prompt, which
-inflates `ngram-mod` results (see the methodology note in Finding 5). It is therefore an
-upper bound; the real gap is at least this large. The stock GGUF has since been deleted
-locally so it has not been re-measured.
-
-Materially worse than the ~6% quoted for the Spark, because the eviction is forced to take
-`lm_head` with it. **The clean fix is to re-split the GGUF so `per_layer_token_embd` is the
-first tensor of a shard** — Metal then maps zero of it, `lm_head` stays on the GPU, and no
-`-ot` is needed at all:
+**The clean fix is to re-split the GGUF so `per_layer_token_embd` is the first tensor of a
+shard.** Metal's span then starts after it, `lm_head` stays on the GPU, and no `-ot` is
+needed at all:
 
 ```
 CPU_Mapped  model buffer size = 28110.09 MiB   <- PLE + token_embd

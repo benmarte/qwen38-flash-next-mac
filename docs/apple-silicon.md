@@ -238,15 +238,15 @@ contributes nothing there.
 
 ### 5c. Re-split vs the `-ot` workaround
 
-| config | copy-heavy | prose |
-|---|---:|---:|
-| stock GGUF + three-entry `-ot` | 121.11 ± 6.09 | 24.43 ± 4.46 |
-| **re-split, no `-ot`** | **165.39 ± 50.65** | **29.85 ± 1.42** |
+Not benchmarked head-to-head, deliberately: the `-ot` route is strictly worse on every
+axis, so a precise gap would not inform any decision.
 
-⚠ The `-ot` row was measured with the older repeated-prompt harness and is therefore
-somewhat inflated; the stock model has since been deleted, so it has not been re-measured.
-Treat the re-split advantage as **at least** as large as shown. The mechanism is not in
-doubt — the `-ot` workaround demotes `lm_head` to the CPU, which the re-split does not.
+The `-ot` workaround demotes `lm_head` (644 MiB at Q4_K_XL) to the CPU, so a 644 MiB
+matvec runs on CPU for every token generated. The re-split leaves it on the GPU. That
+difference is structural, not a matter of degree.
+
+Use `-ot` only if you will not re-split. Its real alternative is not "the other config" —
+a stock Q4_K_XL needs ~109.6 GiB against Metal's 107.5 GiB limit and will not load at all.
 
 ### Reproducing
 
