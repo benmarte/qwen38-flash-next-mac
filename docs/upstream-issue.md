@@ -108,17 +108,32 @@ and now lives in evictable page cache — the recipe's intended behaviour.
 
 ### Cost
 
-`output.weight` (lm_head, 497 MiB) now runs on CPU every token:
+`output.weight` (lm_head, 497 MiB at IQ3 / 644 MiB at Q4) now runs on CPU every token.
+Measured on UD-Q4_K_XL (5 reps, distinct prompt per rep, fresh server):
 
-| task | PLE wired | PLE offloaded | |
-|---|---:|---:|---|
-| free-form prose | 35.29 tok/s | 23.40 tok/s | **−34%** |
-| copy-heavy edit | 157.83 tok/s | 136.43 tok/s | −14% |
+| task | `-ot` workaround | re-split (below) |
+|---|---:|---:|
+| copy-heavy edit | 121.11 ± 6.09 | **165.39 ± 50.65** |
+| free-form prose | 24.43 ± 4.46 | **29.85 ± 1.42** |
+
+⚠ The `-ot` column was taken with an earlier harness that repeated one prompt, which
+inflates `ngram-mod` results (see the methodology note in Finding 5). It is therefore an
+upper bound; the real gap is at least this large. The stock GGUF has since been deleted
+locally so it has not been re-measured.
 
 Materially worse than the ~6% quoted for the Spark, because the eviction is forced to take
-`lm_head` with it. **Suggested clean fix:** re-split the GGUF so `per_layer_token_embd` is
-alone in its own shard. Metal would then map zero tensors from that file and skip it
-entirely, with no need to demote `lm_head` and no speed cost. I have not tested this yet.
+`lm_head` with it. **The clean fix is to re-split the GGUF so `per_layer_token_embd` is the
+first tensor of a shard** — Metal then maps zero of it, `lm_head` stays on the GPU, and no
+`-ot` is needed at all:
+
+```
+CPU_Mapped  model buffer size = 28110.09 MiB   <- PLE + token_embd
+MTL0_Mapped model buffer size =   650.82 MiB   <- lm_head, on GPU
+MTL0_Mapped model buffer size = 77405.57 MiB   <- blk.* only
+```
+
+Ideally the shards would simply be cut this way at quant time; it costs nothing and removes
+the Metal caveat entirely.
 
 ## Finding 4 — quantized KV cache abort reproduces (README issue #2)
 
@@ -135,17 +150,36 @@ without tensor overrides.
 
 ## Finding 5 — `ngram-mod` is a far bigger win on Metal than on GB10
 
-Unrelated to the NVMe trick, but worth adding to the README's table. Same model, same box:
+Unrelated to the NVMe trick, but worth adding to the README's table.
 
-| task | `--spec-type none` | `--spec-type ngram-mod` | |
+**Methodology warning first**, because it is easy to get this wrong: `--spec-type
+ngram-mod` accumulates a draft store for the life of the server process. Repeating a prompt
+measures that cache, not the model. On a freshly started server, five *identical* prose
+requests gave `31.8 -> 31.2 -> 35.1 -> 81.2 -> 215.5` tok/s — a 6.8x inflation.
+`cache_prompt: false` does not prevent it. Numbers below use a distinct prompt per
+repetition and a fresh server per configuration, 5 reps, UD-Q4_K_XL, M5 Max:
+
+| task | spec off | `ngram-mod` | |
 |---|---:|---:|---|
-| copy-heavy edit (temp 0) | 34.22 tok/s | **157.83 tok/s** | **4.6×** |
-| copy-heavy edit (temp 1.0) | — | 160.21 tok/s | 4.7× |
-| free-form prose (control) | 34.32 tok/s | 35.29 tok/s | no change |
+| copy-heavy edit | 28.26 ± 1.06 | **165.39 ± 50.65** | **5.9×** |
+| free-form prose | 26.63 ± 0.38 | 29.85 ± 1.42 | unchanged |
 
-Wall clock on the edit task: 36.8s → 7.7s. The repo reports 1.4× on a Spark; M5 Max verifies
-the 50–60 token spans much faster, so the amortization pays off far more. Holds at realistic
-sampling, so it is not a greedy-decoding artifact.
+The repo reports ~1.4× on a Spark. M5 Max verifies the 50–60 token spans much faster, so
+the amortization pays off considerably more. Prose is unchanged, as expected — its output
+shares no n-grams with the prompt.
+
+Realistic agentic-coding tasks split into two clean regimes:
+
+| task | tok/s |
+|---|---:|
+| whole-file rewrite | 149.43 ± 38.86 |
+| add a new function (emit full file) | 123.05 ± 39.43 |
+| targeted diff/patch | 29.49 ± 1.29 |
+| explain code | 26.57 ± 0.70 |
+
+Emitting a file runs at ~120–150 tok/s even when the code is new, because the surrounding
+file is drafted from the prompt. Anything that does not reproduce its input runs at the
+unaccelerated ~27–30 tok/s.
 
 ## Finding 6 — mmproj works alongside `ngram-mod`
 

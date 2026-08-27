@@ -36,7 +36,8 @@ Differences from the Linux/CUDA recipe:
    three-entry `-ot` (§2, costs throughput).
 2. **f16 KV is mandatory**, not merely advisable — q8_0 aborts (§4).
 3. **Don't run `tools/warm_table.py`** (§7).
-4. `--spec-type ngram-mod` is worth ~6.9x on copy-heavy work here (§5).
+4. `--spec-type ngram-mod` is worth 5.9x on copy-heavy work here, and nothing on
+   prose (§5).
 
 ## 1. Why `-ot per_layer_token_embd=CPU` alone does nothing on Metal
 

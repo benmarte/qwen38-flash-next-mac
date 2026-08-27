@@ -1,7 +1,8 @@
 # Qwen3.8-Flash-Next on Apple Silicon
 
 Running **Qwen3.8-Flash-Next** (180B, Q4) on a 128 GB Apple Silicon Mac, with vision, a
-262k-capable context, and **~156–165 tok/s on agentic coding work**.
+262k-capable context, at **~120–150 tok/s when emitting files** (and ~27–30 tok/s
+for reasoning-only output).
 
 This is the macOS/Metal counterpart to
 [0xBakeer/qwen38-flash-next-spark](https://github.com/0xBakeer/qwen38-flash-next-spark),
@@ -155,7 +156,7 @@ llama.cpp-qwen4exp/build/bin/llama-server \
 | `-lm mmap` | the offload depends on the file being mapped | `--mlock` / `--no-mmap` wires the whole model and defeats the fix **with no error** |
 | `--cache-type-k/v f16` | quantized KV is broken on this arch | `q8_0` aborts at `qwen4exp.cpp:544` during load-time warmup |
 | `--parallel 1` | concurrency is broken on this arch | a second in-flight request crashes the server |
-| `--spec-type ngram-mod` | ~6.9x on copy-heavy work | **no error** — you just get a server ~5x slower on coding tasks |
+| `--spec-type ngram-mod` | 5.9x on copy-heavy work | **no error** — you just get a server ~6x slower whenever the model emits a file |
 | `--mmproj` + `--image-min-tokens 1024` | vision | **no error** — vision is simply absent |
 
 The last two are the dangerous ones: omit them and everything works, just far worse, with
