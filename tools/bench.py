@@ -2,7 +2,7 @@
 """Repeated benchmark reporting mean/stdev, not best-of-N."""
 import json, sys, os, urllib.request, statistics
 
-API = "http://127.0.0.1:9100"
+API = os.environ.get("QFN_API", "http://127.0.0.1:9000")
 label = sys.argv[1]
 src = open(sys.argv[2]).read()
 REPS = int(sys.argv[3]) if len(sys.argv) > 3 else 5
