@@ -60,16 +60,28 @@ find_mmproj() {
   done
 }
 
+# Optional. Qwen3.8 works with the built-in template; some users prefer a
+# custom one (e.g. LM Studio's qwen-sharp). Set QFN_CHAT_TEMPLATE to override.
+find_chat_template() {
+  [[ -n "${QFN_CHAT_TEMPLATE:-}" ]] && { echo "$QFN_CHAT_TEMPLATE"; return; }
+  local c
+  for c in \
+      "$HOME/.lmstudio/chat-templates/qwen-sharp/chat_template.jinja" \
+      "$HOME/.config/llama.cpp/qwen38-chat_template.jinja"; do
+    [[ -f "$c" ]] && { echo "$c"; return; }
+  done
+}
+
 BIN="$(find_bin || true)"
 MODEL="$(find_model || true)"
 MMPROJ="$(find_mmproj || true)"
+CHAT_TEMPLATE="$(find_chat_template || true)"
 
 PORT="${QFN_PORT:-9000}"
 HOST="${QFN_HOST:-127.0.0.1}"
 CTX="${QFN_CTX:-131072}"
 ALIAS="${QFN_ALIAS:-qwen3.8-flash-next}"
 SPEC="${QFN_SPEC:-ngram-mod}"
-CHAT_TEMPLATE="${QFN_CHAT_TEMPLATE:-}"
 
 # Tensor overrides. Empty by default: with a re-split model the shard boundary
 # alone keeps the PLE table out of Metal's mapping span, and lm_head stays on
@@ -81,6 +93,7 @@ if [[ "${1:-}" == "--show" ]]; then
   printf 'bin      %s\nmodel    %s\nmmproj   %s\nspec     %s\not       %s\nlisten   %s:%s\nctx      %s\n' \
     "${BIN:-<not found>}" "${MODEL:-<not found>}" "${MMPROJ:-<none, vision disabled>}" \
     "$SPEC" "${OT:-<none>}" "$HOST" "$PORT" "$CTX"
+  printf 'template %s\n' "${CHAT_TEMPLATE:-<built-in>}"
   exit 0
 fi
 
