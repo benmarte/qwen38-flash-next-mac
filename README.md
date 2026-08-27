@@ -86,9 +86,9 @@ cmake --build build -j --target llama-server
 Neither patch from the upstream repo is needed here: `rowband-ple-quant` only matters if
 you quantize yourself, and `canreuse-qwen4exp` targets CUDA graph capture.
 
-> If you use a script that symlinks `llama-server` into your `PATH` from a master
-> checkout, it will overwrite the qwen4exp binary. `qwen-start` pins the binary by
-> absolute path to avoid this.
+> **Watch out:** if you use a helper that symlinks `llama-server` into your `PATH` from a
+> master checkout, it will silently replace this binary and the model stops loading.
+> Invoke the qwen4exp build by absolute path, or keep it out of `PATH` entirely.
 
 ### 2. Download the model and vision projector
 
@@ -120,44 +120,90 @@ the space back.
 
 ### 4. Run
 
-```bash
-./qwen-start --show    # check what it resolved
-./qwen-start
-```
-
-It auto-discovers the binary, model, and mmproj in common locations. Override anything:
-
-| variable | default |
-|---|---|
-| `QFN_BIN` | auto-discovered qwen4exp `llama-server` |
-| `QFN_MODEL` | auto-discovered first shard |
-| `QFN_MMPROJ` | auto-discovered `mmproj-F16.gguf` |
-| `QFN_PORT` / `QFN_HOST` | `9000` / `127.0.0.1` |
-| `QFN_CTX` | `131072` |
-| `QFN_SPEC` | `ngram-mod` (`none` to disable) |
-| `QFN_OT` | empty — set only for a **stock** (non-re-split) GGUF |
-| `QFN_CHAT_TEMPLATE` | unset |
-
-Copy `qwen-start` somewhere on your `PATH` if you want it available everywhere.
-
-### Using a stock GGUF instead (worse, but no re-split)
-
-If you would rather not re-split, all three overrides are required — dropping any one
-silently re-wires the whole 26.8 GiB:
+There is no launcher in this repo on purpose — run it however suits you. The recipe is
+this command:
 
 ```bash
-QFN_OT='per_layer_token_embd=CPU,output\.weight=CPU,output_hc_=CPU' ./qwen-start
+llama.cpp-qwen4exp/build/bin/llama-server \
+  -m ~/models/qwen38fn-resplit/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00002.gguf \
+  --alias qwen3.8-flash-next \
+  --host 127.0.0.1 --port 9000 \
+  -c 131072 \
+  -ngl 999 \
+  --jinja -fa on \
+  --parallel 1 \
+  -lm mmap \
+  --cache-type-k f16 --cache-type-v f16 \
+  --spec-type ngram-mod \
+  --mmproj ~/models/mmproj-F16.gguf --image-min-tokens 1024 \
+  --temp 1.0 --top-p 0.95 --top-k 20
 ```
 
-Costs ~34% on prose because it demotes `lm_head` to the CPU.
+**Every flag below is load-bearing.** Four of them fail in ways that are easy to miss:
+
+| flag | why | if you omit it |
+|---|---|---|
+| the **qwen4exp binary path** | `qwen4exp` is not in master | `unknown model architecture: 'qwen4exp'` — and note that scripts which symlink `llama-server` into your `PATH` from a master checkout will silently replace this binary |
+| `-lm mmap` | the offload depends on the file being mapped | `--mlock` / `--no-mmap` wires the whole model and defeats the fix **with no error** |
+| `--cache-type-k/v f16` | quantized KV is broken on this arch | `q8_0` aborts at `qwen4exp.cpp:544` during load-time warmup |
+| `--parallel 1` | concurrency is broken on this arch | a second in-flight request crashes the server |
+| `--spec-type ngram-mod` | ~6.9x on copy-heavy work | **no error** — you just get a server ~5x slower on coding tasks |
+| `--mmproj` + `--image-min-tokens 1024` | vision | **no error** — vision is simply absent |
+
+The last two are the dangerous ones: omit them and everything works, just far worse, with
+nothing to tell you.
+
+### Verifying the offload actually worked
+
+The buffer-size lines are **only printed at `-lv 4`** — at the default verbosity you will
+see nothing, so add it for one run:
+
+```bash
+llama-server ... -lv 4 2>&1 | grep -E "CPU_Mapped|MTL0_Mapped"
+```
+
+A correct re-split load looks like this:
+
+```
+CPU_Mapped  model buffer size = 28110.09 MiB   <- PLE + token_embd
+MTL0_Mapped model buffer size =   650.82 MiB   <- lm_head, on GPU
+MTL0_Mapped model buffer size = 77405.57 MiB   <- blk.* only
+```
+
+If instead you see `MTL0_Mapped` buffers summing to roughly your whole model size, the
+offload is **not** working and the table is wired.
+
+Cross-check against the OS — the mapped file should be only partly resident, which is
+impossible for wired pages:
+
+```bash
+vmmap -w $(pgrep -f llama-server) | grep <your-model>.gguf
+# mapped file [103.0G  85.7G   0K   0K] SM=SHM   <- VSIZE > RSDNT means pages are evictable
+```
+
+Note that overall "wired" memory stays high regardless: the ~76 GiB of compute weights
+*must* be GPU-resident. The offload only removes the 26.8 GiB table, so judge success by
+the buffer split and by resident-vs-VSIZE, not by the wired total.
+
+### Client configuration
+
+`llama-server` **ignores the `model` field in requests** — it answers any model id,
+including nonsense ones, with whatever is loaded. A client pointed at the wrong id gets
+plausible answers from the wrong model instead of an error. If you run several models on
+one port, check `curl localhost:9000/v1/models` before trusting which one replied.
+
+For vision, your client also needs to be told the model accepts images. Clients commonly
+gate this on their own metadata and will strip images before sending if it says text-only.
 
 ## Benchmarking
 
 ```bash
-./qwen-start &
+# start the server (see step 4), then:
 python3 tools/bench.py         mylabel bench/prompts/header.txt 5
 python3 tools/agentic-bench.py         bench/prompts/header.txt
 ```
+
+Both honour `QFN_API` (default `http://127.0.0.1:9000`).
 
 Decode rate comes from the server's own `timings.predicted_per_second`, so prefill is
 excluded. **Use at least 5 repetitions** — single-shot numbers here are unreliable;
