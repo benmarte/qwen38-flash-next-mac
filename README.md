@@ -30,28 +30,36 @@ Full derivation with source citations: **[docs/apple-silicon.md](docs/apple-sili
 
 ## Results
 
-Measured on Apple M5 Max, 128 GB, UD-Q4_K_XL re-split, 5 reps each.
+Apple M5 Max, 128 GB, UD-Q4_K_XL re-split. **5 reps, distinct prompt per rep, fresh server
+per configuration** — see [Benchmarking](#benchmarking) for why that matters.
 
 | agentic task | tok/s |
 |---|---:|
-| whole-file rewrite | 164.7 ± 9.7 |
-| add a new function (emit full file) | 156.0 ± 3.2 |
-| explain code | 95.6 ± 61.6 |
-| targeted diff/patch | 77.7 ± 37.0 |
-| free-form prose | 32.2 ± 6.0 |
+| whole-file rewrite | 149.4 ± 38.9 |
+| add a new function (emit full file) | 123.1 ± 39.4 |
+| targeted diff/patch | 29.5 ± 1.3 |
+| explain code | 26.6 ± 0.7 |
 
-Anything that emits a file runs at ~156–165 tok/s, **including writing new code** — the
-surrounding file is drafted from context. You only fall to ~32 when the output shares
-nothing with the input.
+There are two regimes, and the gap between them is large:
 
-What each piece contributes:
+- **Emitting a file: ~120–150 tok/s.** Most of the output is drafted from the copy in
+  your prompt, so even writing new code is fast.
+- **Everything else: ~27–30 tok/s.** Explaining, reasoning, or emitting a small diff shares
+  nothing with the input, so speculation cannot help.
+
+Since agentic coding is mostly the first kind, that is where you will spend your time — but
+a reasoning-heavy turn drops to the floor rate.
+
+What speculation is worth:
 
 | | copy-heavy | prose |
 |---|---:|---:|
-| no speculation | 28.9 ± 3.6 | 27.2 ± 0.6 |
-| `--spec-type ngram-mod` | **199.1 ± 8.8** | 32.2 ± 6.0 |
-| stock GGUF + `-ot` workaround | 121.1 ± 6.1 | 24.4 ± 4.5 |
-| **re-split + ngram-mod** (this repo) | **199.1 ± 8.8** | **32.2 ± 6.0** |
+| no speculation | 28.3 ± 1.1 | 26.6 ± 0.4 |
+| **`--spec-type ngram-mod`** | **165.4 ± 50.7** | 29.9 ± 1.4 |
+
+**5.9x on copy-heavy work, and nothing on prose** — as expected, since prose output shares
+no n-grams with the prompt. `ngram-mod` needs no draft model and no extra memory, and is
+exact: the target verifies every token, so output is identical.
 
 Memory: **81.2 GiB Metal** of a 107.5 GiB default limit, with the 26.8 GiB table in
 evictable page cache. Without the fix the model needs ~109.6 GiB and **will not load**.
@@ -199,15 +207,37 @@ gate this on their own metadata and will strip images before sending if it says 
 
 ```bash
 # start the server (see step 4), then:
-python3 tools/bench.py         mylabel bench/prompts/header.txt 5
-python3 tools/agentic-bench.py         bench/prompts/header.txt
+python3 tools/bench.py         mylabel bench/prompts 5
+python3 tools/agentic-bench.py         bench/prompts 5
 ```
 
-Both honour `QFN_API` (default `http://127.0.0.1:9000`).
+Both honour `QFN_API` (default `http://127.0.0.1:9000`). Decode rate comes from the
+server's own `timings.predicted_per_second`, so prefill is excluded.
 
-Decode rate comes from the server's own `timings.predicted_per_second`, so prefill is
-excluded. **Use at least 5 repetitions** — single-shot numbers here are unreliable;
-individual prose runs ranged 23.5–39.9 tok/s on identical settings.
+### ⚠ ngram-mod accumulates state across requests — do not repeat prompts
+
+`--spec-type ngram-mod` builds a draft store that persists for the life of the server
+process. **Sending the same prompt repeatedly measures that cache, not the model.** On a
+freshly started server, five identical prose requests gave:
+
+```
+31.8   31.2   35.1   81.2   215.5 tok/s      <- 6.8x inflation, pure artifact
+```
+
+Setting `cache_prompt: false` does **not** prevent it — the state lives in the speculator,
+not the prompt cache.
+
+This is easy to get wrong and it inflates results dramatically. Two tasks in an earlier
+draft of this README were overstated ~3x by exactly this mistake (`targeted-patch` 77.7 vs
+a true 29.5; `explain-code` 95.6 vs a true 26.6).
+
+The harnesses here therefore use a **different source file and a different prose topic for
+every repetition**. Also **restart the server between configurations** — the store does not
+reset between requests.
+
+A good sanity signal: with clean methodology the low-throughput tasks have tiny standard
+deviations (±0.4 to ±1.4). If you see prose at ±6 or higher, or climbing run-over-run, you
+are measuring the cache.
 
 ## Gotchas
 

@@ -185,73 +185,76 @@ noting it only triggered once `-ot` was in play — q8_0 KV ran fine without ten
 overrides, so this is easy to hit *only after* following the recipe. At 24 KB/token f16
 is cheap anyway: 131k context = 4.1 GiB.
 
-## 5. Performance (UD-Q4_K_XL, re-split, 5 reps, mean ± stdev)
+## 5. Performance (UD-Q4_K_XL, re-split)
 
-All rows below are the **same model and same methodology** — UD-Q4_K_XL re-split, f16 KV,
-131k ctx, `--parallel 1`, mmproj loaded, `temperature=0`, decode rate from the server's
-own `timings.predicted_per_second` (prefill excluded). 5 repetitions each.
+**Methodology, and a trap worth knowing about.** `--spec-type ngram-mod` accumulates a
+draft store that persists for the life of the server process. Repeating a prompt therefore
+measures the cache rather than the model. On a freshly started server, five *identical*
+prose requests gave:
+
+```
+31.8   31.2   35.1   81.2   215.5 tok/s      <- 6.8x inflation, pure artifact
+```
+
+`cache_prompt: false` does not prevent it — the state is in the speculator. All numbers
+below use a **distinct prompt per repetition** (a different source file, a different prose
+topic) and a **fresh server per configuration**, 5 reps, `temperature=0`,
+`timings.predicted_per_second` so prefill is excluded.
+
+An earlier revision of this document reported figures taken with repeated prompts; two were
+overstated roughly 3x. They are corrected below. A useful sanity signal: with clean
+methodology the slow tasks have very tight stdevs (±0.4 to ±1.4). Wide or climbing numbers
+mean contamination.
 
 ### 5a. What `--spec-type ngram-mod` is worth
 
 | task | spec off | `ngram-mod` | |
 |---|---:|---:|---|
-| copy-heavy edit | 28.93 ± 3.64 | **199.07 ± 8.81** | **6.9×** |
-| free-form prose | 27.16 ± 0.59 | 32.16 ± 6.04 | ~unchanged |
+| copy-heavy edit | 28.26 ± 1.06 | **165.39 ± 50.65** | **5.9×** |
+| free-form prose | 26.63 ± 0.38 | 29.85 ± 1.42 | ~1.1×, i.e. nothing |
 
-`ngram-mod` needs no draft model and no extra memory, and is exact — the target verifies
-every token, so output is identical. The repo reports ~1.4× on a Spark; M5 Max verifies
-the 50–60 token spans much faster, so the amortization pays off far more.
+Prose is unchanged, which is the expected result: its output shares no n-grams with the
+prompt, so there is nothing to draft. The upstream repo reports ~1.4× on copy-heavy work on
+a Spark; M5 Max verifies the 50–60 token spans much faster, so the amortization pays off
+considerably more.
 
-The prose row is within noise (the ngram-mod stdev is 6.04 against a 0.59 baseline); treat
-it as unchanged, not improved.
+The copy-heavy stdev (±50) is genuine task variance — the five source files differ in how
+much of each can be drafted — not measurement noise.
 
 ### 5b. Realistic agentic-coding workloads
 
-The 199 above is the most favourable case — reproduce a file verbatim with one trivial
-change. Real tasks:
-
 | task | tok/s | output |
 |---|---:|---:|
-| whole-file rewrite | 164.66 ± 9.74 | 1200 tok |
-| add a new function (emit full file) | 155.98 ± 3.17 | 1200 tok |
-| explain code | 95.59 ± 61.63 | 1200 tok |
-| targeted diff/patch | 77.72 ± 36.97 | 77 tok |
-| free-form prose | 32.16 ± 6.04 | 1200 tok |
+| whole-file rewrite | 149.43 ± 38.86 | 1200 tok |
+| add a new function (emit full file) | 123.05 ± 39.43 | 1200 tok |
+| targeted diff/patch | 29.49 ± 1.29 | 76 tok |
+| explain code | 26.57 ± 0.70 | 1186 tok |
 
-**Expect ~150–165 tok/s for anything that emits a file**, including writing new code —
-`add-function` generates a real new implementation and still hits 156, because the
-surrounding file is drafted from context. Throughput only collapses to ~32 when the output
-shares nothing with the input. `explain-code` and `targeted-patch` have large stdevs
-(short or mixed-content outputs); treat them as indicative.
+Two clean regimes: **emitting a file runs at ~120–150 tok/s** (most of the output is
+drafted from the copy in the prompt, so even new code is fast), while **anything that does
+not reproduce its input runs at ~27–30 tok/s** — the same as prose, because speculation
+contributes nothing there.
 
 ### 5c. Re-split vs the `-ot` workaround
 
 | config | copy-heavy | prose |
 |---|---:|---:|
 | stock GGUF + three-entry `-ot` | 121.11 ± 6.09 | 24.43 ± 4.46 |
-| **re-split, no `-ot`** | **199.07 ± 8.81** | **32.16 ± 6.04** |
+| **re-split, no `-ot`** | **165.39 ± 50.65** | **29.85 ± 1.42** |
 
-Re-splitting is **+64% copy-heavy** and **+32% prose**, and needs no flags — because
-`lm_head` stays on the GPU.
-
-### Historical: UD-IQ3_XXS (different model, best-of-2, NOT comparable to the above)
-
-Kept only to show the effect is not quant-specific. Superseded by §5a.
-
-| task | spec off | `ngram-mod` |
-|---|---:|---:|
-| copy-heavy edit | 34.22 | 157.83 |
-| free-form prose | 34.32 | 35.29 |
+⚠ The `-ot` row was measured with the older repeated-prompt harness and is therefore
+somewhat inflated; the stock model has since been deleted, so it has not been re-measured.
+Treat the re-split advantage as **at least** as large as shown. The mechanism is not in
+doubt — the `-ot` workaround demotes `lm_head` to the CPU, which the re-split does not.
 
 ### Reproducing
 
-`bench2.py <label> <source-file.txt> 5` and `agentic.py`. Copy-heavy task is "reproduce
-this 160-line C++ header verbatim, changing only the copyright year"; prose is "explain
-consistent hashing with virtual nodes".
+```bash
+python3 tools/bench.py         <label> bench/prompts 5
+python3 tools/agentic-bench.py         bench/prompts 5
+```
 
-**Use ≥5 reps.** Single-shot numbers are unreliable here — individual prose runs ranged
-23.5–39.9. Earlier best-of-2 figures circulated for this work (201.16 / 35.60 prose)
-were high outliers.
+Restart the server between configurations.
 
 ## 6. Memory budget on a 128 GB Mac (UD-Q4_K_XL, re-split, full config)
 
