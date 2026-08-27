@@ -18,10 +18,25 @@ Usage:  resplit.py <first-input-shard> <output-dir> [--dry-run]
 import sys, os, glob, re
 from pathlib import Path
 
-sys.path.insert(0, os.path.expanduser("~/Documents/github/ai/llama.cpp/gguf-py"))
-import numpy as np
-from gguf import GGUFReader, GGUFWriter, GGUFValueType
-from gguf.constants import Keys
+# gguf-py ships inside llama.cpp and is usually not pip-installed. Point
+# GGUF_PY at your checkout's gguf-py directory, or pip install gguf.
+for _c in filter(None, [os.environ.get("GGUF_PY")] + [
+        os.path.expanduser(d) for d in (
+            "~/llama.cpp/gguf-py",
+            "~/src/llama.cpp/gguf-py",
+            "~/Documents/github/ai/llama.cpp/gguf-py",
+        )]):
+    if os.path.isdir(_c):
+        sys.path.insert(0, _c)
+        break
+
+try:
+    import numpy as np
+    from gguf import GGUFReader, GGUFWriter, GGUFValueType
+    from gguf.constants import Keys
+except ImportError as e:
+    sys.exit(f"{e}\n\nNeed numpy and gguf-py. Either `pip install numpy gguf`, or set\n"
+             f"GGUF_PY=/path/to/llama.cpp/gguf-py")
 
 BOUNDARY_TENSOR = "per_layer_token_embd.weight"
 SKIP_KEYS = {
@@ -29,6 +44,13 @@ SKIP_KEYS = {
     Keys.Split.LLM_KV_SPLIT_COUNT,
     Keys.Split.LLM_KV_SPLIT_TENSORS_COUNT,
     Keys.General.ARCHITECTURE,
+    # GGUFReader synthesises these three from the binary header -- they are not
+    # real KV pairs. Copying them writes bogus entries that collide with the
+    # reader's own on re-read ("Duplicate GGUF.version"). llama.cpp ignores
+    # unknown keys so it still loads, but the file is malformed.
+    "GGUF.version",
+    "GGUF.tensor_count",
+    "GGUF.kv_count",
 }
 
 def main():
